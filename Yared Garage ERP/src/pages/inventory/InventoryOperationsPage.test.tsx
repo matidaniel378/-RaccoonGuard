@@ -126,4 +126,43 @@ describe('InventoryOperationsPage part workflow', () => {
     expect(mocks.rpc).toHaveBeenCalledWith('get_low_stock_parts', { p_organization_id: 'org-2' })
     expect(mocks.from).toHaveBeenCalledWith('parts')
   })
+
+  it('cancels an unreceived purchase through the status RPC and preserves its record', async () => {
+    mocks.organizations = [{
+      id: 'org-1',
+      name: 'Garage',
+      permissions: ['purchasing.view', 'purchasing.create', 'purchasing.update'],
+    }]
+    mocks.tables = {
+      purchases: [{
+        id: 'purchase-1',
+        reference_number: 'PO-100',
+        supplier_id: 'supplier-1',
+        status: 'draft',
+        created_at: '2026-10-27T00:00:00Z',
+      }],
+      purchase_lines: [],
+      suppliers: [{ id: 'supplier-1', name: 'Parts Supplier' }],
+      parts: [],
+      inventory_locations: [],
+    }
+    mocks.rpc.mockImplementation(async (name: string) => {
+      if (name === 'cancel_purchase') {
+        const purchase = mocks.tables.purchases.find((row) => row.id === 'purchase-1')
+        if (purchase) purchase.status = 'cancelled'
+      }
+      return { data: null, error: null }
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    render(<InventoryOperationsPage kind="purchases" />)
+
+    expect(await screen.findByText('PO-100')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel purchase' }))
+
+    expect(await screen.findByText('Purchase cancelled.')).toHaveAttribute('role', 'status')
+    expect(mocks.rpc).toHaveBeenCalledWith('cancel_purchase', { p_purchase_id: 'purchase-1' })
+    expect(mocks.tables.purchases[0].status).toBe('cancelled')
+    vi.restoreAllMocks()
+  })
 })

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '../../auth/AuthContext'
+import { getOrganizationForRoute } from '../../auth/routePermissions'
 import { formatDateValue } from '../../lib/formatters'
 import { supabase } from '../../lib/supabase'
 import { useAppSelector } from '../../store/store'
@@ -41,8 +42,9 @@ export function AccessManagementPage() {
   const calendar = useAppSelector((state) => state.ui.calendar)
   const language = useAppSelector((state) => state.ui.language)
   const { organizations } = useAuth()
-  const organization = organizations[0]
+  const organization = getOrganizationForRoute(organizations, '/access-management')
   const canManage = organization?.permissions.includes('members.manage') ?? false
+  const canApprove = organization?.permissions.includes('organization.owner') ?? false
   const [tab, setTab] = useState<Tab>('requests')
   const [requests, setRequests] = useState<AccessRequest[]>([])
   const [members, setMembers] = useState<OrganizationMember[]>([])
@@ -57,7 +59,7 @@ export function AccessManagementPage() {
   const loadData = useCallback(async () => {
     if (!supabase || !organization) {
       setLoading(false)
-      return
+      return false
     }
 
     setLoading(true)
@@ -86,8 +88,10 @@ export function AccessManagementPage() {
       setRoles(nextRoles)
       setRequestRoles((current) => Object.fromEntries(nextRequests.map((request) => [request.membership_id, current[request.membership_id] ?? []])))
       setMemberRoles((current) => Object.fromEntries(nextMembers.map((member) => [member.membership_id, current[member.membership_id] ?? member.role_ids])))
+      return true
     } catch (loadError) {
       setError(errorMessage(loadError, t('auth.managementUnavailable')))
+      return false
     } finally {
       setLoading(false)
     }
@@ -105,8 +109,7 @@ export function AccessManagementPage() {
     try {
       const result = await action()
       if (result.error) throw new Error(result.error.message)
-      setNotice(successMessage)
-      await loadData()
+      if (await loadData()) setNotice(successMessage)
     } catch (actionError) {
       setError(errorMessage(actionError, t('auth.managementUnavailable')))
     } finally {
@@ -115,6 +118,10 @@ export function AccessManagementPage() {
   }
 
   const handleApprove = async (request: AccessRequest) => {
+    if (!canApprove) {
+      setError(t('auth.ownerRequired'))
+      return
+    }
     const roleIds = requestRoles[request.membership_id] ?? []
     if (!request.email_confirmed) {
       setError(t('auth.approvalNeedsVerifiedEmail'))
@@ -147,30 +154,46 @@ export function AccessManagementPage() {
     if (!window.confirm(t('auth.confirmDeactivate'))) return
 
     await runAction(member.membership_id, async () => {
-      const { error: updateError } = await client
+      const { data, error: updateError } = await client
         .from('organization_members')
         .update({ status: 'inactive' })
         .eq('organization_id', organization.id)
         .eq('id', member.membership_id)
         .eq('status', 'active')
-      return { error: updateError }
+        .select('id')
+        .maybeSingle()
+      if (updateError) return { error: updateError }
+      if (!data?.id) return { error: { message: t('auth.memberNotUpdated') } }
+      return { error: null }
     }, t('auth.memberDeactivated'))
   }
 
   const handleReject = async (request: AccessRequest) => {
+    if (!canApprove) {
+      setError(t('auth.ownerRequired'))
+      return
+    }
     const client = supabase
     if (!client || !organization) return
     if (!window.confirm(t('auth.confirmReject'))) return
 
     await runAction(request.membership_id, async () => {
-      const { error: updateError } = await client
-        .from('organization_members')
-        .update({ status: 'inactive' })
-        .eq('organization_id', organization.id)
-        .eq('id', request.membership_id)
-        .eq('status', 'pending_approval')
-      return { error: updateError }
+      const { error: rpcError } = await client.rpc('reject_organization_member', {
+        p_organization_member_id: request.membership_id,
+      })
+      return { error: rpcError }
     }, t('auth.accessRequestRejected'))
+  }
+
+  const handleReactivate = async (member: OrganizationMember) => {
+    const client = supabase
+    if (!client || !canApprove || !window.confirm(t('auth.confirmReactivate'))) return
+    await runAction(member.membership_id, async () => {
+      const { error: rpcError } = await client.rpc('reactivate_employee', {
+        p_organization_member_id: member.membership_id,
+      })
+      return { error: rpcError }
+    }, t('auth.memberReactivated'))
   }
 
   const handleRoleChange = async (member: OrganizationMember) => {
@@ -229,8 +252,8 @@ export function AccessManagementPage() {
                   <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{formatDateValue(request.requested_at, language, calendar)}</td>
                   <td className="px-4 py-3">{roleMultiSelect(requestRoles[request.membership_id] ?? [], (next) => setRequestRoles((current) => ({ ...current, [request.membership_id]: next })), `request-role-${request.membership_id}`)}</td>
                   <td className="px-4 py-3"><div className="flex gap-2">
-                    {canManage && <button type="button" disabled={workingId === request.membership_id || !request.email_confirmed || !(requestRoles[request.membership_id]?.length)} onClick={() => void handleApprove(request)} className="brand-button rounded-lg px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40">{t('auth.approveRequest')}</button>}
-                    {canManage && <button type="button" disabled={workingId === request.membership_id} onClick={() => void handleReject(request)} className="border border-red-300 px-3 py-2 text-xs font-medium text-red-700 disabled:opacity-50 dark:border-red-900 dark:text-red-300">{t('auth.rejectRequest')}</button>}
+                    {canApprove && <button type="button" disabled={workingId === request.membership_id || !request.email_confirmed || !(requestRoles[request.membership_id]?.length)} onClick={() => void handleApprove(request)} className="brand-button rounded-lg px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40">{t('auth.approveRequest')}</button>}
+                    {canApprove && <button type="button" disabled={workingId === request.membership_id} onClick={() => void handleReject(request)} className="border border-red-300 px-3 py-2 text-xs font-medium text-red-700 disabled:opacity-50 dark:border-red-900 dark:text-red-300">{t('auth.rejectRequest')}</button>}
                   </div></td>
                 </tr>)}
               </tbody>
@@ -256,6 +279,7 @@ export function AccessManagementPage() {
                     <td className="px-4 py-3"><div className="flex gap-2">
                       {canManage && member.membership_status === 'active' && !protectedMember && roleChanged && <button type="button" disabled={workingId === member.membership_id} onClick={() => void handleRoleChange(member)} className="border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200">{t('auth.changeMemberRole')}</button>}
                       {canManage && member.membership_status === 'active' && !protectedMember && <button type="button" disabled={workingId === member.membership_id} onClick={() => void handleDeactivate(member)} className="border border-red-300 px-3 py-2 text-xs font-medium text-red-700 disabled:opacity-50 dark:border-red-900 dark:text-red-300">{t('auth.deactivateMember')}</button>}
+                      {canApprove && member.membership_status === 'inactive' && member.role_ids.length > 0 && <button type="button" disabled={workingId === member.membership_id} onClick={() => void handleReactivate(member)} className="border border-emerald-300 px-3 py-2 text-xs font-medium text-emerald-700 disabled:opacity-50 dark:border-emerald-900 dark:text-emerald-300">{t('auth.reactivateMember')}</button>}
                     </div></td>
                   </tr>
                 })}

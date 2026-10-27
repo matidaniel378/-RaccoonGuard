@@ -102,7 +102,7 @@ The SQL Editor is a trusted administrative surface. The transaction fails if any
 
 ## Later memberships
 
-Do not grant Owner/Admin through public signup or client-supplied metadata. After signup and email verification, an applicant remains pending until an authorized administrator calls the database approval workflow with an organization-scoped role. Only an Owner may assign protected system roles. Email addresses never determine roles.
+Do not grant Owner/Admin through public signup or client-supplied metadata. After signup and email verification, an applicant remains pending until an Owner approves the database approval workflow with one or more organization-scoped employee roles. Email addresses never determine roles.
 
 ## Local setup
 

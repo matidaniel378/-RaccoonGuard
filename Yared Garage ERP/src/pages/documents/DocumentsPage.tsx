@@ -53,7 +53,8 @@ export function DocumentsPage() {
   const [showCreate, setShowCreate] = useState(false)
   const [form, setForm] = useState<DocumentForm>({ document_type: '', note: '', file: null })
   const [editing, setEditing] = useState<DocumentRecord | null>(null)
-  const [editForm, setEditForm] = useState({ document_type: '', note: '' })
+  const [editForm, setEditForm] = useState({ filename: '', document_type: '', note: '' })
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [preview, setPreview] = useState<{ document: DocumentRecord; url: string } | null>(null)
 
   const loadDocuments = useCallback(async () => {
@@ -148,14 +149,23 @@ export function DocumentsPage() {
 
   const startEdit = (document: DocumentRecord) => {
     setEditing(document)
-    setEditForm({ document_type: document.document_type, note: document.note ?? '' })
+    setEditForm({ filename: document.filename, document_type: document.document_type, note: document.note ?? '' })
     setError('')
     setNotice('')
   }
 
   const saveMetadata = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!supabase || !organization || !editing) return
+    if (!supabase || !organization || !editing || !canUpdate) return
+    const filename = editForm.filename.trim()
+    const hasInvalidFilenameCharacter = [...filename].some((character) => {
+      const code = character.charCodeAt(0)
+      return character === '/' || character === '\\' || code < 32 || code === 127
+    })
+    if (!filename || filename.length > 255 || hasInvalidFilenameCharacter) {
+      setError(t('documents.invalidFilename'))
+      return
+    }
     if (!editForm.document_type.trim()) {
       setError('Document type is required.')
       return
@@ -165,14 +175,30 @@ export function DocumentsPage() {
     setNotice('')
     try {
       const { data: updatedDocument, error: updateError } = await supabase.from('garage_documents').update({
+        filename,
         document_type: editForm.document_type.trim(),
         note: editForm.note.trim() || null,
       }).eq('organization_id', organization.id).eq('id', editing.id).select('id').maybeSingle()
       if (updateError) throw updateError
       if (!updatedDocument?.id) throw new Error('Document details were not updated.')
+      const updatedRecord = {
+        ...editing,
+        filename,
+        document_type: editForm.document_type.trim(),
+        note: editForm.note.trim() || null,
+      }
+      setDocuments((current) => current.map((document) => document.id === editing.id ? updatedRecord : document))
+      setPreview((current) => current?.document.id === editing.id
+        ? { ...current, document: updatedRecord }
+        : current)
       setEditing(null)
-      await loadDocuments()
-      setNotice('Document details updated.')
+      try {
+        await loadDocuments()
+      } catch (refreshError) {
+        setError(t('documents.metadataUpdatedRefreshFailed', { message: errorMessage(refreshError) }))
+        return
+      }
+      setNotice(t('documents.detailsUpdated'))
     } catch (updateError) {
       setError(errorMessage(updateError))
     } finally {
@@ -239,39 +265,47 @@ export function DocumentsPage() {
   }
 
   const deleteDocument = async (document: DocumentRecord) => {
-    if (!supabase || !organization || !window.confirm('Delete this document and its stored file?')) return
+    if (!supabase || !organization || !canDelete || !window.confirm('Delete this document and its stored file?')) return
+    const [pathOrganizationId, ...pathSegments] = document.storage_path.split('/')
+    if (pathOrganizationId !== organization.id || pathSegments.length !== 1 || !pathSegments[0] || pathSegments[0] === '.' || pathSegments[0] === '..') {
+      setError(t('documents.fileOutsideOrganization'))
+      return
+    }
+    setDeletingId(document.id)
     setError('')
     setNotice('')
-    const { error: storageError } = await supabase.storage.from('garage-documents').remove([document.storage_path])
-    if (storageError) {
-      setError(`Stored file was not deleted; document metadata remains. ${storageError.message}`)
-      return
-    }
-
-    const { data: deletedDocument, error: metadataError } = await supabase.from('garage_documents')
-      .delete()
-      .eq('organization_id', organization.id)
-      .eq('id', document.id)
-      .select('id')
-      .maybeSingle()
-    if (metadataError) {
-      setError(`Stored file was deleted, but document metadata remains. Retry deletion to remove the metadata: ${metadataError.message}`)
-      return
-    }
-    if (!deletedDocument?.id) {
-      setError('Stored file was deleted, but document metadata was not removed. Refresh and retry deletion if the record remains.')
-      await loadDocuments().catch((loadError: unknown) => setError((current) => `${current} List refresh failed: ${errorMessage(loadError)}`))
-      return
-    }
-    let refreshed = true
     try {
+      const { error: storageError } = await supabase.storage.from('garage-documents').remove([document.storage_path])
+      if (storageError) {
+        setError(t('documents.storedFileDeleteFailed', { message: storageError.message }))
+        return
+      }
+
+      const { data: deletedDocument, error: metadataError } = await supabase.from('garage_documents')
+        .delete()
+        .eq('organization_id', organization.id)
+        .eq('id', document.id)
+        .select('id')
+        .maybeSingle()
+      if (metadataError) {
+        setError(t('documents.metadataDeleteFailed', { message: metadataError.message }))
+        return
+      }
+      if (!deletedDocument?.id) {
+        setError(t('documents.metadataNotRemoved'))
+        await loadDocuments().catch((loadError: unknown) => setError((current) => `${current} ${t('documents.listRefreshFailed', { message: errorMessage(loadError) })}`))
+        return
+      }
+
+      setDocuments((current) => current.filter((entry) => entry.id !== document.id))
+      if (preview?.document.id === document.id) setPreview(null)
       await loadDocuments()
+      setNotice(t('documents.deleted'))
     } catch (loadError) {
-      refreshed = false
-      setError(`Document and stored file deleted, but the list could not be refreshed: ${errorMessage(loadError)}`)
+      setError(t('documents.deleteRefreshFailed', { message: errorMessage(loadError) }))
+    } finally {
+      setDeletingId(null)
     }
-    if (preview?.document.id === document.id) setPreview(null)
-    if (refreshed) setNotice('Document and stored file deleted.')
   }
 
   return (
@@ -319,6 +353,10 @@ export function DocumentsPage() {
         <form onSubmit={(event) => void saveMetadata(event)} className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 md:grid-cols-2">
           <h2 className="text-lg font-semibold md:col-span-2">Edit document details: {editing.filename}</h2>
           <label className="grid gap-1 text-sm">
+            {t('forms.fileName')}
+            <input required maxLength={255} value={editForm.filename} onChange={(event) => setEditForm({ ...editForm, filename: event.target.value })} className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950" />
+          </label>
+          <label className="grid gap-1 text-sm">
             Document type
             <input required value={editForm.document_type} onChange={(event) => setEditForm({ ...editForm, document_type: event.target.value })} className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950" />
           </label>
@@ -333,7 +371,7 @@ export function DocumentsPage() {
         </form>
       )}
 
-      {loading ? <p className="text-sm text-slate-500">Loading...</p> : error ? null : documents.length === 0 ? (
+      {loading ? <p className="text-sm text-slate-500">Loading...</p> : documents.length === 0 ? (
         <p className="rounded-xl border border-dashed border-slate-300 p-4 text-sm text-slate-600 dark:border-slate-700 dark:text-slate-300">No documents uploaded.</p>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[1.25fr_0.75fr]">
@@ -353,7 +391,7 @@ export function DocumentsPage() {
                       <button type="button" onClick={() => void download(document)} className="rounded border border-slate-300 px-2 py-1 dark:border-slate-700">Download</button>
                       <button type="button" onClick={() => void printDocument(document)} className="rounded border border-slate-300 px-2 py-1 dark:border-slate-700">{t('documents.print')}</button>
                       {canUpdate && <button type="button" onClick={() => startEdit(document)} className="rounded border border-slate-300 px-2 py-1 dark:border-slate-700">Edit</button>}
-                      {canDelete && <button type="button" onClick={() => void deleteDocument(document)} className="rounded border border-red-300 px-2 py-1 text-red-700 dark:border-red-700">Delete</button>}
+                      {canDelete && <button type="button" disabled={deletingId !== null} onClick={() => void deleteDocument(document)} className="rounded border border-red-300 px-2 py-1 text-red-700 disabled:opacity-50 dark:border-red-700">{deletingId === document.id ? t('documents.deleting') : 'Delete'}</button>}
                     </td>
                   </tr>
                 ))}

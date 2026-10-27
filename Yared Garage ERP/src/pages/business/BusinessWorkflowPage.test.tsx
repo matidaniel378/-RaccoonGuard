@@ -147,6 +147,50 @@ describe('BusinessWorkflowPage organization access', () => {
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   })
 
+  it('cancels appointments through the authorized status workflow and preserves the record', async () => {
+    mocks.organizations = [{
+      id: 'org-2',
+      name: 'Appointment Garage',
+      permissions: ['appointments.view', 'appointments.update'],
+    }]
+    let status = 'scheduled'
+    mocks.rpc.mockImplementation(async (name: string) => {
+      if (name === 'list_appointments') {
+        return {
+          data: [{
+            appointment_id: 'appointment-1',
+            appointment_number: 'AP-100',
+            customer_name: 'Customer',
+            plate_number: 'ABC-123',
+            scheduled_at: '2026-10-28T10:00:00Z',
+            requested_service: 'Inspection',
+            status,
+          }],
+          error: null,
+        }
+      }
+      if (name === 'update_appointment_status') {
+        status = 'cancelled'
+        return { data: null, error: null }
+      }
+      return { data: [], error: null }
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    render(<BusinessWorkflowPage kind="appointments" />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel appointment' }))
+
+    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('update_appointment_status', {
+      p_appointment_id: 'appointment-1',
+      p_status: 'cancelled',
+      p_notes: null,
+    }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Appointment cancelled.')
+    expect(status).toBe('cancelled')
+    vi.restoreAllMocks()
+  })
+
   it('prints real invoice line and payment totals using an isolated print window', async () => {
     const invoice = {
       invoice_id: 'invoice-1',

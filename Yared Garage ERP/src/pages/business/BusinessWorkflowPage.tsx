@@ -143,6 +143,7 @@ export function BusinessWorkflowPage({ kind }: { kind: BusinessKind }) {
   const [accounts, setAccounts] = useState<BusinessRow[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [actionPending, setActionPending] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [open, setOpen] = useState(false)
@@ -152,14 +153,15 @@ export function BusinessWorkflowPage({ kind }: { kind: BusinessKind }) {
 
   const canCreate = permissions.some((permission) => createPermissions[kind].includes(permission))
   const canIssueInvoice = permissions.includes('invoices.update') || permissions.includes('invoices.manage')
+  const canUpdateAppointment = permissions.includes('appointments.update')
   const canUpdateEstimate = permissions.includes('estimates.update')
   const canApproveEstimate = permissions.includes('estimates.approve')
   const canCreateWorkOrder = permissions.includes('jobs.create')
   const title = t(titleKeys[kind])
   const statusLabel = (status: string) => t(`statusLabels.${status.toLowerCase().replaceAll(' ', '_')}`, { defaultValue: status })
 
-  const load = useCallback(async () => {
-    if (!supabase || !organization) { setLoading(false); return }
+  const load = useCallback(async (): Promise<boolean> => {
+    if (!supabase || !organization) { setLoading(false); return false }
     setLoading(true)
     setError('')
     try {
@@ -224,8 +226,10 @@ export function BusinessWorkflowPage({ kind }: { kind: BusinessKind }) {
         setRows((data ?? []) as BusinessRow[])
         setTaxRates((data ?? []) as BusinessRow[])
       }
+      return true
     } catch (loadError) {
       setError(errorMessage(loadError))
+      return false
     } finally {
       setLoading(false)
     }
@@ -331,9 +335,12 @@ export function BusinessWorkflowPage({ kind }: { kind: BusinessKind }) {
       }
       if (result.error) throw result.error
       if (kind === 'payments') paymentRequest.current = null
-      setNotice(t('business.saved', { item: title }))
       setOpen(false)
-      await load()
+      if (!await load()) {
+        setError(t('business.saveRefreshFailed', { item: title }))
+        return
+      }
+      setNotice(t('business.saved', { item: title }))
     } catch (saveError) {
       setError(errorMessage(saveError))
     } finally {
@@ -342,12 +349,32 @@ export function BusinessWorkflowPage({ kind }: { kind: BusinessKind }) {
   }
 
   const runAction = async (rpcName: string, args: Record<string, unknown>, success: string) => {
-    if (!supabase) return
+    if (!supabase || actionPending) return
     setError('')
     setNotice('')
-    const { error: rpcError } = await supabase.rpc(rpcName, args)
-    if (rpcError) setError(errorMessage(rpcError))
-    else { setNotice(success); await load() }
+    setActionPending(true)
+    try {
+      const { error: rpcError } = await supabase.rpc(rpcName, args)
+      if (rpcError) throw rpcError
+      if (!await load()) {
+        setError(t('business.actionRefreshFailed', { item: title }))
+        return
+      }
+      setNotice(success)
+    } catch (actionError) {
+      setError(errorMessage(actionError))
+    } finally {
+      setActionPending(false)
+    }
+  }
+
+  const cancelAppointment = (appointment: BusinessRow) => {
+    if (!canUpdateAppointment || !window.confirm(t('business.confirmCancelAppointment'))) return
+    void runAction(
+      'update_appointment_status',
+      { p_appointment_id: text(appointment, 'appointment_id'), p_status: 'cancelled', p_notes: null },
+      t('business.appointmentCancelled'),
+    )
   }
 
   const printInvoice = async (invoice: BusinessRow) => {
@@ -486,6 +513,7 @@ export function BusinessWorkflowPage({ kind }: { kind: BusinessKind }) {
       {kind === 'tax' && (permissions.includes('tax.view') || permissions.includes('accounting.view')) && <TaxReport organizationId={organization?.id ?? ''} />}
       {error && <p role="alert" className="border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}
       {notice && <p role="status" className="border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}
+      {actionPending && <p role="status" className="text-sm text-slate-500">{t('common.loading')}</p>}
       {open && <form onSubmit={(event) => void save(event)} className="grid gap-3 border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 md:grid-cols-2">
         <h2 className="md:col-span-2 font-semibold">{title}</h2>
         {kind === 'appointments' && <>{select('customer_id',t('business.fields.customer'),customers)}{select('vehicle_id',t('business.fields.vehicle'),vehicles)}{field('scheduled_at',t('business.fields.dateTime'),true,'datetime-local')}{field('requested_service',t('business.fields.requestedService'))}{field('notes',t('business.fields.notes'),false)}</>}
@@ -507,7 +535,20 @@ export function BusinessWorkflowPage({ kind }: { kind: BusinessKind }) {
       </form>}
       {kind !== 'expenses' && (loading ? <p className="py-6 text-sm text-slate-500">{t('common.loading')}</p> : error ? null : rows.length === 0 ? <p className="border border-dashed border-slate-300 p-6 text-sm text-slate-600">{t('common.noRecords')}</p> : <div className="overflow-x-auto border border-slate-200 dark:border-slate-800"><table className="w-full min-w-[900px] text-left text-sm"><thead className="bg-slate-50"><tr>{(columnsByKind[kind] ?? []).map((key)=><th key={key} className="p-3">{t(`business.columns.${key}`)}</th>)}</tr></thead><tbody className="divide-y divide-slate-200">
         {rows.map((row,index)=><tr key={text(row,kind==='appointments'?'appointment_id':kind==='estimates'?'estimate_id':kind==='invoices'?'invoice_id':kind==='payments'?'payment_id':kind==='tax'?'tax_rate_id':'journal_entry_id',String(index))}>
-          {kind==='appointments'&&<><td className="p-3">{text(row,'appointment_number')}</td><td className="p-3">{text(row,'customer_name')}</td><td className="p-3">{text(row,'plate_number')}</td><td className="p-3">{new Intl.DateTimeFormat(i18n.language.startsWith('am')?'am-ET':'en-ET',{dateStyle:'medium',timeStyle:'short'}).format(new Date(text(row,'scheduled_at')))}</td><td className="p-3">{text(row,'requested_service')}</td><td className="p-3">{statusLabel(text(row,'status'))}</td><td className="p-3 flex gap-2">{text(row,'status')==='scheduled'&&<button onClick={()=>void runAction('update_appointment_status',{p_appointment_id:text(row,'appointment_id'),p_status:'confirmed',p_notes:null},t('business.appointmentConfirmed'))}>{t('business.actions.confirm')}</button>}{text(row,'status')==='confirmed'&&<button onClick={()=>void runAction('update_appointment_status',{p_appointment_id:text(row,'appointment_id'),p_status:'checked_in',p_notes:null},t('business.appointmentCheckedIn'))}>{t('business.actions.checkIn')}</button>}{['confirmed','checked_in'].includes(text(row,'status'))&&<button onClick={()=>void runAction('convert_appointment_to_work_order',{p_appointment_id:text(row,'appointment_id'),p_priority:'normal'},t('business.workOrderCreated'))}>{t('business.actions.createWorkOrder')}</button>}</td></>}
+          {kind === 'appointments' && <>
+            <td className="p-3">{text(row, 'appointment_number')}</td>
+            <td className="p-3">{text(row, 'customer_name')}</td>
+            <td className="p-3">{text(row, 'plate_number')}</td>
+            <td className="p-3">{new Intl.DateTimeFormat(i18n.language.startsWith('am') ? 'am-ET' : 'en-ET', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(text(row, 'scheduled_at')))}</td>
+            <td className="p-3">{text(row, 'requested_service')}</td>
+            <td className="p-3">{statusLabel(text(row, 'status'))}</td>
+            <td className="p-3 flex gap-2">
+              {canUpdateAppointment && text(row, 'status') === 'scheduled' && <button type="button" onClick={() => void runAction('update_appointment_status', { p_appointment_id: text(row, 'appointment_id'), p_status: 'confirmed', p_notes: null }, t('business.appointmentConfirmed'))}>{t('business.actions.confirm')}</button>}
+              {canUpdateAppointment && text(row, 'status') === 'confirmed' && <button type="button" onClick={() => void runAction('update_appointment_status', { p_appointment_id: text(row, 'appointment_id'), p_status: 'checked_in', p_notes: null }, t('business.appointmentCheckedIn'))}>{t('business.actions.checkIn')}</button>}
+              {canUpdateAppointment && canCreateWorkOrder && ['confirmed', 'checked_in'].includes(text(row, 'status')) && <button type="button" onClick={() => void runAction('convert_appointment_to_work_order', { p_appointment_id: text(row, 'appointment_id'), p_priority: 'normal' }, t('business.workOrderCreated'))}>{t('business.actions.createWorkOrder')}</button>}
+              {canUpdateAppointment && ['scheduled', 'confirmed', 'checked_in'].includes(text(row, 'status')) && <button type="button" onClick={() => cancelAppointment(row)}>{t('business.actions.cancelAppointment')}</button>}
+            </td>
+          </>}
           {kind === 'estimates' && <>
             <td className="p-3">{text(row, 'estimate_number')}</td>
             <td className="p-3">{text(row, 'customer_name')}</td>

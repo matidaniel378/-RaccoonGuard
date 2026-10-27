@@ -61,11 +61,13 @@ export function InventoryOperationsPage({ kind }: { kind: InventoryKind }) {
   const [lines, setLines] = useState<PurchaseLineDraft[]>([lineDraft()])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [actionPending, setActionPending] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
   const canCreate = kind === 'inventory' ? permissions.includes('inventory.create') : kind === 'suppliers' ? permissions.includes('suppliers.create') : kind === 'purchases' ? permissions.includes('purchasing.create') : false
   const canUpdate = kind === 'inventory' ? permissions.includes('inventory.update') : kind === 'suppliers' ? permissions.includes('suppliers.update') : false
+  const canCancelPurchase = kind === 'purchases' && permissions.includes('purchasing.update')
   const canAdjust = permissions.includes('inventory.adjust')
   const canReserve = permissions.includes('inventory.update') || permissions.includes('jobs.update')
 
@@ -238,11 +240,29 @@ export function InventoryOperationsPage({ kind }: { kind: InventoryKind }) {
   }
 
   const run = async (rpc: string, args: Record<string, unknown>, success: string) => {
-    if (!supabase) return
+    if (!supabase || actionPending) return
     setError(''); setNotice('')
-    const { error: rpcError } = await supabase.rpc(rpc, args)
-    if (rpcError) setError(rpcError.message)
-    else { setNotice(success); await load() }
+    setActionPending(true)
+    try {
+      const { error: rpcError } = await supabase.rpc(rpc, args)
+      if (rpcError) throw rpcError
+      if (!await load()) {
+        setError(t('inventoryOps.messages.actionRefreshFailed', { item: title }))
+        return
+      }
+      setNotice(success)
+    } catch (actionError) {
+      setError(errorMessage(actionError))
+    } finally {
+      setActionPending(false)
+    }
+  }
+
+  const cancelPurchase = (purchase: Row) => {
+    if (!canCancelPurchase
+      || !['draft', 'ordered'].includes(value(purchase, 'status'))
+      || !window.confirm(t('inventoryOps.messages.confirmCancelPurchase'))) return
+    void run('cancel_purchase', { p_purchase_id: value(purchase, 'id') }, t('inventoryOps.messages.purchaseCancelled'))
   }
 
   const addUnit = async (event: FormEvent<HTMLFormElement>) => {
@@ -280,7 +300,7 @@ export function InventoryOperationsPage({ kind }: { kind: InventoryKind }) {
     <div className="flex gap-2">
     <button type="button" disabled={loading} onClick={() => void load()} className={classes}>{t('inventoryOps.actions.refresh')}</button>{canCreate && <button type="button" onClick={() => startCreate()} className="brand-button rounded-lg px-3 py-2 text-sm font-semibold">{t(kind === 'inventory' ? 'inventoryOps.actions.addPart' : kind === 'suppliers' ? 'inventoryOps.actions.addSupplier' : 'inventoryOps.actions.newPurchase')}</button>}</div>
     </header>
-    {error && <p role="alert" className="border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}{notice && <p role="status" className="border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}
+    {error && <p role="alert" className="border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}{notice && <p role="status" className="border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}{actionPending && <p role="status" className="text-sm text-slate-500">{t('common.loading')}</p>}
     {kind === 'inventory' && canCreate && <div className="flex flex-wrap gap-2">
     <button type="button" onClick={()=>setShowUnitForm(!showUnitForm)} className={classes}>{t('inventoryOps.actions.addUnit')}</button>
     <button type="button" onClick={()=>setShowLocationForm(!showLocationForm)} className={classes}>{t('inventoryOps.actions.addLocation')}</button>
@@ -401,7 +421,7 @@ export function InventoryOperationsPage({ kind }: { kind: InventoryKind }) {
     <div>
     <h2 className="font-semibold">{value(purchase,'reference_number')}</h2>
     <p className="text-sm text-slate-600">{suppliers.find((supplier)=>supplier.id===value(purchase,'supplier_id'))?.label??t('inventoryOps.fields.supplier')} · {statusLabel(value(purchase,'status'))}</p>
-    </div>{value(purchase,'status')==='draft'&&permissions.includes('purchasing.update')&&<button type="button" onClick={()=>void run('submit_purchase',{p_purchase_id:value(purchase,'id')},t('inventoryOps.messages.purchaseSubmitted'))} className="border border-slate-300 px-3 py-2 text-sm">{t('inventoryOps.actions.submit')}</button>}</div>
+    </div>{value(purchase,'status')==='draft'&&permissions.includes('purchasing.update')&&<button type="button" disabled={actionPending} onClick={()=>void run('submit_purchase',{p_purchase_id:value(purchase,'id')},t('inventoryOps.messages.purchaseSubmitted'))} className="border border-slate-300 px-3 py-2 text-sm disabled:opacity-50">{t('inventoryOps.actions.submit')}</button>}{canCancelPurchase&&['draft','ordered'].includes(value(purchase,'status'))&&<button type="button" disabled={actionPending} onClick={()=>cancelPurchase(purchase)} className="border border-red-300 px-3 py-2 text-sm text-red-700 disabled:opacity-50">{t('inventoryOps.actions.cancelPurchase')}</button>}</div>
     <div className="mt-3 divide-y divide-slate-200">{purchaseLines.filter((line)=>value(line,'purchase_id')===value(purchase,'id')).map((line)=>
     <div key={value(line,'id')} className="flex flex-wrap items-center justify-between gap-3 py-2 text-sm">
     <span>{parts.find((part)=>part.id===value(line,'part_id'))?.label??value(line,'part_id')} · {t('inventoryOps.messages.ordered')}: {value(line,'ordered_quantity')} · {t('inventoryOps.messages.received')}: {value(line,'received_quantity')} · {t('inventoryOps.fields.unitCost')}: {money(line.unit_cost)}</span>{Number(line.received_quantity)<Number(line.ordered_quantity)&&['ordered','partially_received'].includes(value(purchase,'status'))&&permissions.includes('purchasing.update')&&<form onSubmit={(event)=>{event.preventDefault();const input=new FormData(event.currentTarget);void run('receive_purchase',{p_purchase_id:value(purchase,'id'),p_part_id:value(line,'part_id'),p_location_id:String(input.get('location_id')),p_received_quantity:Number(input.get('quantity')),p_idempotency_key:crypto.randomUUID(),p_unit_cost:Number(line.unit_cost)},t('inventoryOps.messages.quantityReceived'))}} className="flex gap-2">

@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   filters: vi.fn(),
   organizations: [] as Array<{ id: string; name: string; permissions: string[] }>,
   insertError: null as Error | null,
+  deleteError: null as Error | null,
 }))
 
 vi.mock('../../lib/supabase', () => ({
@@ -53,6 +54,7 @@ describe('DocumentsPage storage and metadata workflow', () => {
       permissions: ['documents.view', 'documents.create', 'documents.update', 'documents.delete'],
     }]
     mocks.insertError = null
+    mocks.deleteError = null
     mocks.uploads.mockResolvedValue({ error: null })
     mocks.removes.mockResolvedValue({ error: null })
     mocks.signedUrl.mockResolvedValue({ data: { signedUrl: 'https://signed.example/file' }, error: null })
@@ -98,6 +100,7 @@ describe('DocumentsPage storage and metadata workflow', () => {
           },
           select: () => query,
           maybeSingle: async () => {
+            if (mocks.deleteError) return { data: null, error: mocks.deleteError }
             const found = mocks.docs.some((doc) => doc.id === id)
             if (found) mocks.docs = mocks.docs.filter((doc) => doc.id !== id)
             return { data: found ? { id } : null, error: null }
@@ -212,16 +215,45 @@ describe('DocumentsPage storage and metadata workflow', () => {
     await screen.findByText('registration.pdf')
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.change(screen.getByLabelText('File name'), { target: { value: 'registration-renamed.pdf' } })
     fireEvent.change(screen.getByLabelText('Document type'), { target: { value: 'Archived registration' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save details' }))
-    await waitFor(() => expect(mocks.docs[0].document_type).toBe('Archived registration'))
+    await waitFor(() => expect(mocks.docs[0]).toMatchObject({
+      filename: 'registration-renamed.pdf',
+      document_type: 'Archived registration',
+    }))
     expect(screen.getByRole('status')).toHaveTextContent('Document details updated.')
 
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
     await waitFor(() => expect(mocks.docs).toHaveLength(0))
     expect(mocks.removes).toHaveBeenCalledWith(['org-1/registration.pdf'])
-    expect(screen.queryByText('registration.pdf')).not.toBeInTheDocument()
+    expect(screen.queryByText('registration-renamed.pdf')).not.toBeInTheDocument()
+    vi.restoreAllMocks()
+  })
+
+  it('refuses to delete a file outside the active organization', async () => {
+    mocks.docs.push({
+      id: 'doc-1',
+      organization_id: 'org-1',
+      created_by: 'user-1',
+      filename: 'registration.pdf',
+      file_type: 'application/pdf',
+      document_type: 'Vehicle registration',
+      note: null,
+      storage_path: 'org-2/registration.pdf',
+      file_size: 50,
+      created_at: new Date().toISOString(),
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<DocumentsPage />)
+    await screen.findByText('registration.pdf')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('outside the active organization')
+    expect(mocks.removes).not.toHaveBeenCalled()
+    expect(mocks.docs).toHaveLength(1)
     vi.restoreAllMocks()
   })
 
@@ -265,6 +297,39 @@ describe('DocumentsPage storage and metadata workflow', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
     expect(mocks.docs).toHaveLength(1)
     expect(mocks.removes).toHaveBeenCalledWith(['org-1/registration.pdf'])
+    vi.restoreAllMocks()
+  })
+
+  it('keeps the row visible and retries metadata deletion after the file was removed', async () => {
+    mocks.docs.push({
+      id: 'doc-1',
+      organization_id: 'org-1',
+      created_by: 'user-1',
+      filename: 'registration.pdf',
+      file_type: 'application/pdf',
+      document_type: 'Vehicle registration',
+      note: null,
+      storage_path: 'org-1/registration.pdf',
+      file_size: 50,
+      created_at: new Date().toISOString(),
+    })
+    mocks.deleteError = new Error('metadata delete denied')
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<DocumentsPage />)
+    await screen.findByText('registration.pdf')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Stored file was deleted, but document metadata remains.')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(mocks.docs).toHaveLength(1)
+
+    mocks.deleteError = null
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => expect(mocks.docs).toHaveLength(0))
+    expect(mocks.removes).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('status')).toHaveTextContent('Document and stored file deleted.')
     vi.restoreAllMocks()
   })
 })

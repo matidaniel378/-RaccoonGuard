@@ -45,16 +45,17 @@ export function GarageDataPage({ kind }: { kind: GarageKind }) {
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
   const organizationId = organization?.id
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (): Promise<boolean> => {
     const client = supabase
     if (!client || !organizationId) {
       setLoading(false)
-      return
+      return false
     }
     setLoading(true)
     setError('')
@@ -114,8 +115,10 @@ export function GarageDataPage({ kind }: { kind: GarageKind }) {
           setAssignees(((assigneeResult.data ?? []) as Assignee[]).filter((member) => member.role_names.includes('Mechanic')))
         }
       }
+      return true
     } catch (loadError) {
       setError(errorText(loadError))
+      return false
     } finally {
       setLoading(false)
     }
@@ -150,6 +153,7 @@ export function GarageDataPage({ kind }: { kind: GarageKind }) {
   const saveForm = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!supabase || !organizationId) return
+    if ((!editingId && !canCreate) || (editingId && !canUpdate)) return
     setSaving(true)
     setError('')
     try {
@@ -166,11 +170,14 @@ export function GarageDataPage({ kind }: { kind: GarageKind }) {
         result = await supabase.rpc('create_work_order', { p_organization_id: organizationId, p_customer_id: form.customer_id, p_vehicle_id: form.vehicle_id, p_complaint: form.complaint, p_priority: form.priority, p_assigned_to_member_id: form.assigned_to_member_id || null })
       }
       if (result.error) throw result.error
-      setNotice(t(editingId ? 'garage.saved' : 'garage.created'))
       setOpen(false)
       setForm(emptyForm)
       setEditingId(null)
-      await loadData()
+      if (!await loadData()) {
+        setError(t('garage.savedRefreshFailed'))
+        return
+      }
+      setNotice(t(editingId ? 'garage.saved' : 'garage.created'))
     } catch (saveError) {
       setError(errorText(saveError))
     } finally {
@@ -179,7 +186,10 @@ export function GarageDataPage({ kind }: { kind: GarageKind }) {
   }
 
   const deleteRecord = async (recordId: string) => {
-    if (!supabase || !window.confirm(t('detailActions.confirmDelete'))) return
+    if (!supabase || !organizationId || !canDelete || deletingId !== null || !window.confirm(t('detailActions.confirmDelete'))) return
+    setDeletingId(recordId)
+    setError('')
+    setNotice('')
     setError('')
     setNotice('')
     try {
@@ -195,28 +205,45 @@ export function GarageDataPage({ kind }: { kind: GarageKind }) {
           : { p_work_order_id: recordId }
       const { error: deleteError } = await supabase.rpc(rpc, args)
       if (deleteError) throw deleteError
+      if (!await loadData()) {
+        setError(t('garage.deleteRefreshFailed'))
+        return
+      }
       setNotice(t('garage.recordDeleted'))
-      await loadData()
     } catch (deleteError) {
       setError(errorText(deleteError))
+    } finally {
+      setDeletingId(null)
     }
   }
 
   const updateWorkOrder = async (workOrder: WorkOrder, changes: Partial<WorkOrder>) => {
-    if (!supabase) return
+    if (!supabase || saving || (!canUpdate && !canViewAssigned)) return
     setError('')
+    setNotice('')
+    setSaving(true)
     const assignedTo = Object.hasOwn(changes, 'assigned_to_member_id')
       ? changes.assigned_to_member_id ?? null
       : workOrder.assigned_to_member_id
-    const { error: updateError } = await supabase.rpc('update_work_order', {
-      p_work_order_id: workOrder.work_order_id,
-      p_status: changes.status ?? workOrder.status,
-      p_diagnosis: changes.diagnosis ?? workOrder.diagnosis,
-      p_notes: changes.notes ?? workOrder.notes,
-      p_assigned_to_member_id: assignedTo,
-    })
-    if (updateError) setError(updateError.message)
-    else await loadData()
+    try {
+      const { error: updateError } = await supabase.rpc('update_work_order', {
+        p_work_order_id: workOrder.work_order_id,
+        p_status: changes.status ?? workOrder.status,
+        p_diagnosis: changes.diagnosis ?? workOrder.diagnosis,
+        p_notes: changes.notes ?? workOrder.notes,
+        p_assigned_to_member_id: assignedTo,
+      })
+      if (updateError) throw updateError
+      if (!await loadData()) {
+        setError(t('garage.savedRefreshFailed'))
+        return
+      }
+      setNotice(t('garage.saved'))
+    } catch (updateError) {
+      setError(errorText(updateError))
+    } finally {
+      setSaving(false)
+    }
   }
 
   const filteredCustomers = useMemo(() => customers.filter((customer) => `${customer.full_name} ${customer.phone ?? ''} ${customer.email ?? ''}`.toLowerCase().includes(search.toLowerCase())), [customers, search])
@@ -235,6 +262,8 @@ export function GarageDataPage({ kind }: { kind: GarageKind }) {
       </header>
       {error && <p role="alert" className="border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}
       {notice && <p role="status" className="border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}
+      {saving && !open && <p role="status" className="text-sm text-slate-500">{t('common.saving')}</p>}
+      {deletingId !== null && <p role="status" className="text-sm text-slate-500">{t('common.loading')}</p>}
 
       {open && <form onSubmit={(event) => void saveForm(event)} className="grid gap-3 border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 md:grid-cols-2">
         <h2 className="md:col-span-2 text-base font-semibold">{t(editingId ? 'garage.editRecord' : 'garage.newRecord')}</h2>

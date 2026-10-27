@@ -17,9 +17,21 @@ export type SearchableModule = {
   subtitle: (row: Record<string, unknown>) => string
 }
 
+const RESULTS_PER_MODULE = 4
+const MAX_RESULTS = 12
+const MAX_QUERY_LENGTH = 120
+
 const value = (row: Record<string, unknown>, key: string) => {
   const current = row[key]
   return current === null || current === undefined ? '' : String(current)
+}
+
+function recordRows(data: unknown): Record<string, unknown>[] {
+  return Array.isArray(data)
+    ? data.filter((row: unknown): row is Record<string, unknown> => (
+      typeof row === 'object' && row !== null && !Array.isArray(row)
+    ))
+    : []
 }
 
 const searchableModules: SearchableModule[] = [
@@ -67,6 +79,15 @@ const searchableModules: SearchableModule[] = [
     fields: ['title', 'description', 'status'],
     title: (row) => value(row, 'title') || 'Task',
     subtitle: (row) => [value(row, 'status'), value(row, 'description')].filter(Boolean).join(' • '),
+  },
+  {
+    route: '/services',
+    permissions: ['services.view'],
+    table: 'garage_services',
+    select: 'id, name, category, description, organization_id',
+    fields: ['name', 'category', 'description'],
+    title: (row) => value(row, 'name') || 'Service',
+    subtitle: (row) => [value(row, 'category'), value(row, 'description')].filter(Boolean).join(' • '),
   },
   {
     route: '/inventory',
@@ -138,9 +159,15 @@ export function getSearchableModules(permissions: string[]) {
 }
 
 function buildSearchFilter(fields: string[], query: string) {
-  const term = query.trim().replace(/[,%_()\\"]/g, ' ')
-  if (!term) return ''
-  return fields.map((field) => `${field}.ilike.%${term}%`).join(',')
+  if (!query) return ''
+  return fields.map((field) => `${field}.ilike.%${query}%`).join(',')
+}
+
+function normalizeSearchTerm(query: string) {
+  return query.trim().slice(0, MAX_QUERY_LENGTH)
+    .replace(/[,.:%_*():\\"]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 export async function searchAcrossERP({
@@ -148,18 +175,21 @@ export async function searchAcrossERP({
   organizationId,
   permissions,
   query,
+  routes,
 }: {
   client: SupabaseClient | null
   organizationId: string
   permissions: string[]
   query: string
+  routes?: string[]
 }): Promise<GlobalSearchResult[]> {
   if (!client || !organizationId) return []
 
-  const term = query.trim()
+  const term = normalizeSearchTerm(query)
   if (!term) return []
 
   const modules = getSearchableModules(permissions)
+    .filter((module) => !routes || routes.includes(module.route))
 
   const batches = await Promise.all(
     modules.map(async (module) => {
@@ -171,11 +201,11 @@ export async function searchAcrossERP({
         .select(module.select)
         .eq('organization_id', organizationId)
         .or(clause)
-        .limit(4)
+        .limit(RESULTS_PER_MODULE)
 
       if (error) throw error
 
-      const rows = Array.isArray(data) ? (data as unknown as Record<string, unknown>[]) : []
+      const rows = recordRows(data)
 
       return rows.map((row) => ({
         id: `${module.route}:${value(row, 'id')}`,
@@ -186,5 +216,62 @@ export async function searchAcrossERP({
     }),
   )
 
-  return batches.flat().slice(0, 12)
+  if (permissions.includes('employees.view') && (!routes || routes.includes('/employees'))) {
+    const { data, error } = await client.rpc('search_employee_roster', {
+      p_organization_id: organizationId,
+      p_query: term,
+      p_limit: RESULTS_PER_MODULE,
+    })
+    if (error) throw error
+
+    const employeeRows = recordRows(data)
+    const employeeResults = employeeRows.map((row) => ({
+      id: `/employees:${value(row, 'membership_id')}`,
+      title: value(row, 'display_name') || 'Employee',
+      subtitle: value(row, 'job_title') || value(row, 'status') || 'Employee',
+      route: '/employees',
+    }))
+    batches.push(employeeResults)
+  }
+
+  return batches.flat().slice(0, MAX_RESULTS)
+}
+
+export async function searchAcrossOrganizations({
+  client,
+  organizations,
+  query,
+}: {
+  client: SupabaseClient | null
+  organizations: Array<{ id: string; permissions: string[] }>
+  query: string
+}): Promise<GlobalSearchResult[]> {
+  if (!client || !organizations.length) return []
+
+  const organizationByRoute = new Map<string, string>()
+  for (const organization of organizations) {
+    for (const module of getSearchableModules(organization.permissions)) {
+      if (!organizationByRoute.has(module.route)) organizationByRoute.set(module.route, organization.id)
+    }
+    if (organization.permissions.includes('employees.view') && !organizationByRoute.has('/employees')) {
+      organizationByRoute.set('/employees', organization.id)
+    }
+  }
+
+  const searches = await Promise.all(organizations.map(async (organization) => ({
+    organizationId: organization.id,
+    results: await searchAcrossERP({
+      client,
+      organizationId: organization.id,
+      permissions: organization.permissions,
+      query,
+      routes: [...organizationByRoute]
+        .filter(([, organizationId]) => organizationId === organization.id)
+        .map(([route]) => route),
+    }),
+  })))
+
+  return searches.flatMap(({ organizationId, results }) => (
+    results.filter((result) => organizationByRoute.get(result.route) === organizationId)
+  )).slice(0, MAX_RESULTS)
 }

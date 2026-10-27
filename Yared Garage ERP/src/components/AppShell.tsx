@@ -27,7 +27,7 @@ import { useAuth } from '../auth/AuthContext'
 import { canAccessRouteInAnyOrganization } from '../auth/routePermissions'
 import { NotificationCenter } from './NotificationCenter'
 import { supabase } from '../lib/supabase'
-import { searchAcrossERP, type GlobalSearchResult } from '../lib/globalSearch'
+import { searchAcrossOrganizations, type GlobalSearchResult } from '../lib/globalSearch'
 
 const navGroups = [
   {
@@ -119,6 +119,7 @@ export function AppShell() {
       const timeoutId = window.setTimeout(() => {
         setSearchResults([])
         setSearchFailed(false)
+        setSearchLoading(false)
       }, 0)
       return () => window.clearTimeout(timeoutId)
     }
@@ -128,6 +129,7 @@ export function AppShell() {
       if (!organization || !supabase) {
         setSearchResults([])
         setSearchFailed(false)
+        setSearchLoading(false)
         return
       }
 
@@ -135,10 +137,9 @@ export function AppShell() {
         setSearchLoading(true)
         setSearchFailed(false)
         try {
-          const results = await searchAcrossERP({
+          const results = await searchAcrossOrganizations({
             client: supabase,
-            organizationId: organization.id,
-            permissions: organization.permissions,
+            organizations,
             query: trimmed,
           })
           if (!cancelled) setSearchResults(results)
@@ -157,7 +158,7 @@ export function AppShell() {
       cancelled = true
       window.clearTimeout(timeoutId)
     }
-  }, [organization, searchQuery])
+  }, [organization, organizations, searchQuery])
 
   const toggleLanguage = () => {
     const nextLanguage = language === 'en' ? 'am' : 'en'
