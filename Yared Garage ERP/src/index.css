@@ -1,0 +1,84 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Ethiopic:wght@400;500;600;700;800&display=swap');
+@import 'tailwindcss';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --brand-primary: #2b7a78;
+  --brand-secondary: #327f7d;
+  --brand-accent: #3aafa9;
+  --brand-gradient: linear-gradient(135deg, #2b7a78 0%, #327f7d 45%, #3aafa9 100%);
+  font-family: 'Inter', 'Noto Sans Ethiopic', sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+  color: #0f172a;
+  background-color: #f8fafc;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html {
+  background-color: #f8fafc;
+}
+
+.brand-gradient {
+  background-image: var(--brand-gradient);
+}
+
+html.dark {
+  background-color: #020817;
+}
+
+.brand-button {
+  background-image: var(--brand-gradient);
+  color: #fff;
+  border: 1px solid rgba(43, 122, 120, 0.5);
+  box-shadow: 0 10px 25px rgba(43, 122, 120, 0.2);
+  transition: filter 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.brand-button:hover:not(:disabled) {
+  filter: brightness(1.05);
+  transform: translateY(-1px);
+}
+
+.brand-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none;
+}
+
+html[lang='am'] body,
+html[lang='am'] * {
+  font-family: 'Noto Sans Ethiopic', 'Inter', sans-serif;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+html.dark body {
+  background-color: #020817;
+  color: #e2e8f0;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+* {
+  box-sizing: border-box;
+}
